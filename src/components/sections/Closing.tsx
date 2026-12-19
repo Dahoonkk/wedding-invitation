@@ -1,16 +1,9 @@
 import { useEffect, useState, useRef } from "react";
-import confetti from "canvas-confetti";
 import { doc, getDoc, setDoc, updateDoc, increment } from "firebase/firestore";
 import { db } from "../../lib/firebase";
 import { WEDDING } from "../../lib/constants";
 import { kakaoJavaScriptKey, loadKakaoShare } from "../../lib/kakao";
 import { openLoveTerminal } from "../interactive/LoveTerminal";
-
-const fireConfetti = confetti.create(undefined, {
-  resize: true,
-  useWorker: false,
-  disableForReducedMotion: true,
-});
 
 const baseColors = [
   "#38bdf8",
@@ -22,19 +15,52 @@ const baseColors = [
   "#fde68a",
 ];
 
-let cachedEmojiShapes: confetti.Shape[] = [];
-if (typeof window !== "undefined") {
-  try {
-    cachedEmojiShapes = [
-      confetti.shapeFromText({ text: "💧", scalar: 2 }),
-      confetti.shapeFromText({ text: "🔥", scalar: 2 }),
-      confetti.shapeFromText({ text: "🌈", scalar: 1.9 }),
-      confetti.shapeFromText({ text: "❤️", scalar: 1.9 }),
-      confetti.shapeFromText({ text: "✨", scalar: 1.8 }),
-    ];
-  } catch {
-    // Keep regular confetti available on browsers without OffscreenCanvas support.
-  }
+const burstEmojis = ["💧", "🔥", "🌈"];
+const MAX_BURST_PARTICLES = 180;
+
+type ConfettiParticle = {
+  kind: "confetti" | "emoji";
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  gravity: number;
+  drag: number;
+  rotation: number;
+  vr: number;
+  wobble: number;
+  wobbleSpeed: number;
+  size: number;
+  life: number;
+  maxLife: number;
+  color?: string;
+  shape?: "rect" | "circle";
+  sprite?: HTMLCanvasElement;
+};
+
+const emojiSpriteCache = new Map<string, HTMLCanvasElement>();
+
+function getEmojiSprite(emoji: string): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null;
+  const cached = emojiSpriteCache.get(emoji);
+  if (cached) return cached;
+
+  const spriteSize = 64;
+  const canvas = document.createElement("canvas");
+  canvas.width = spriteSize;
+  canvas.height = spriteSize;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, spriteSize, spriteSize);
+  ctx.font =
+    '42px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(emoji, spriteSize / 2, spriteSize / 2 + 2);
+
+  emojiSpriteCache.set(emoji, canvas);
+  return canvas;
 }
 
 async function tryCopy(text: string): Promise<boolean> {
@@ -90,6 +116,11 @@ export default function Closing() {
   const [shareError, setShareError] = useState("");
 
   const lastBurstRef = useRef(0);
+  const photoFrameRef = useRef<HTMLDivElement | null>(null);
+  const burstCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const burstParticlesRef = useRef<ConfettiParticle[]>([]);
+  const burstRafRef = useRef<number | null>(null);
+  const burstLastTimeRef = useRef(0);
   const specialImageTimerRef = useRef<number | null>(null);
   const pendingRef = useRef(0);
   const flushTimerRef = useRef<number | null>(null);
@@ -277,14 +308,26 @@ export default function Closing() {
     };
   }, []);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    burstEmojis.forEach((emoji) => {
+      getEmojiSprite(emoji);
+    });
+
+    return () => {
+      if (burstRafRef.current !== null) {
+        window.cancelAnimationFrame(burstRafRef.current);
+        burstRafRef.current = null;
+      }
+      if (burstCanvasRef.current) {
+        burstCanvasRef.current.remove();
+        burstCanvasRef.current = null;
+      }
+      burstParticlesRef.current = [];
       if (specialImageTimerRef.current) {
         window.clearTimeout(specialImageTimerRef.current);
       }
-    },
-    [],
-  );
+    };
+  }, []);
 
   const handleCopyLink = async () => {
     const success = await tryCopy(pageUrl);
@@ -298,57 +341,270 @@ export default function Closing() {
     }
   };
 
-  const fireSideBurst = () => {
-    const shortLife = {
-      ticks: 60,
-      gravity: 1.4,
-      decay: 0.9,
-      zIndex: 9999,
+  const ensureBurstCanvas = () => {
+    let canvas = burstCanvasRef.current;
+    if (!canvas) {
+      canvas = document.createElement("canvas");
+      canvas.setAttribute("aria-hidden", "true");
+      canvas.style.position = "fixed";
+      canvas.style.top = "0px";
+      canvas.style.left = "0px";
+      canvas.style.width = "100%";
+      canvas.style.height = "100%";
+      canvas.style.pointerEvents = "none";
+      canvas.style.zIndex = "9999";
+      canvas.style.background = "transparent";
+      document.body.appendChild(canvas);
+      burstCanvasRef.current = canvas;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = document.documentElement.clientWidth || window.innerWidth;
+    const height = window.innerHeight;
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    return { canvas, width, height, dpr };
+  };
+
+  const startBurstLoop = () => {
+    if (burstRafRef.current !== null) return;
+    burstLastTimeRef.current = performance.now();
+
+    const step = (now: number) => {
+      const dt = Math.min((now - burstLastTimeRef.current) / 16.667, 2);
+      burstLastTimeRef.current = now;
+
+      const { canvas, width, height, dpr } = ensureBurstCanvas();
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        burstRafRef.current = null;
+        return;
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const nextParticles: ConfettiParticle[] = [];
+      const list = burstParticlesRef.current;
+
+      for (let i = 0; i < list.length; i += 1) {
+        const p = list[i];
+        p.life += dt;
+        if (p.life >= p.maxLife) continue;
+
+        const dragFactor = Math.pow(p.drag, dt);
+        p.vx *= dragFactor;
+        p.vy = p.vy * dragFactor + p.gravity * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.rotation += p.vr * dt;
+        p.wobble += p.wobbleSpeed * dt;
+
+        const progress = p.life / p.maxLife;
+        const alpha =
+          progress < 0.72 ? 1 : Math.max(0, 1 - (progress - 0.72) / 0.28);
+        if (alpha <= 0.01) continue;
+
+        const popScale =
+          p.life < 4
+            ? 0.65 + (p.life / 4) * 0.55
+            : p.life < 9
+              ? 1.2 - ((p.life - 4) / 5) * 0.2
+              : 1;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(p.x, p.y);
+        ctx.scale(popScale, popScale);
+
+        if (p.kind === "emoji" && p.sprite) {
+          ctx.rotate(p.rotation);
+          const half = p.size / 2;
+          ctx.drawImage(p.sprite, -half, -half, p.size, p.size);
+        } else {
+          ctx.rotate(p.rotation);
+          ctx.scale(Math.cos(p.wobble) * 0.65 + 0.35, 1);
+          ctx.fillStyle = p.color ?? "#fb7185";
+          if (p.shape === "circle") {
+            ctx.beginPath();
+            ctx.arc(0, 0, p.size * 0.42, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.fillRect(
+              -p.size * 0.6,
+              -p.size * 0.26,
+              p.size * 1.2,
+              p.size * 0.52,
+            );
+          }
+        }
+
+        ctx.restore();
+        nextParticles.push(p);
+      }
+
+      burstParticlesRef.current = nextParticles;
+
+      if (nextParticles.length > 0) {
+        burstRafRef.current = window.requestAnimationFrame(step);
+      } else {
+        ctx.clearRect(0, 0, width, height);
+        canvas.remove();
+        burstCanvasRef.current = null;
+        burstRafRef.current = null;
+      }
     };
 
-    fireConfetti({
-      ...shortLife,
-      particleCount: 35,
-      angle: 60,
-      spread: 55,
-      startVelocity: 45,
-      origin: { x: 0, y: 0.75 },
-      colors: baseColors,
-    });
+    burstRafRef.current = window.requestAnimationFrame(step);
+  };
 
-    fireConfetti({
-      ...shortLife,
-      particleCount: 35,
-      angle: 120,
-      spread: 55,
-      startVelocity: 45,
-      origin: { x: 1, y: 0.75 },
-      colors: baseColors,
-    });
+  const fireSideBurst = () => {
+    const width = document.documentElement.clientWidth || window.innerWidth;
+    const height = window.innerHeight;
+    const photoRect = photoFrameRef.current?.getBoundingClientRect();
+    const targetX = photoRect
+      ? photoRect.left + photoRect.width * 0.5
+      : width * 0.5;
+    const targetY = photoRect
+      ? photoRect.top + photoRect.height * 0.45
+      : height * 0.36;
+    const originY = Math.min(
+      height - 28,
+      Math.max(targetY + 150, height * 0.8),
+    );
+    const sideOffset = Math.min(width * 0.48, 280);
+    const speedScale = Math.min(Math.max(width / 390, 1), 1.35);
+    const spawned: ConfettiParticle[] = [];
 
-    if (cachedEmojiShapes.length > 0) {
-      fireConfetti({
-        ...shortLife,
-        particleCount: 20,
-        angle: 65,
-        spread: 50,
-        startVelocity: 40,
-        origin: { x: 0.02, y: 0.72 },
-        shapes: cachedEmojiShapes,
-        scalar: 1.5,
-      });
+    const spawnSide = (fromLeft: boolean) => {
+      const originX = fromLeft
+        ? Math.max(8, targetX - sideOffset)
+        : Math.min(width - 8, targetX + sideOffset);
+      const baseAngle = Math.atan2(targetY - 40 - originY, targetX - originX);
+      const spread = (72 * Math.PI) / 180;
 
-      fireConfetti({
-        ...shortLife,
-        particleCount: 20,
-        angle: 115,
-        spread: 50,
-        startVelocity: 40,
-        origin: { x: 0.98, y: 0.72 },
-        shapes: cachedEmojiShapes,
-        scalar: 1.5,
-      });
-    }
+      // 양쪽에서 사진 위쪽·좌우로 크게 뻗어 나가는 색종이 파티클
+      for (let i = 0; i < 24; i += 1) {
+        const angle = baseAngle + (Math.random() - 0.5) * spread;
+        const speed = (17 + Math.random() * 17) * speedScale;
+        spawned.push({
+          kind: "confetti",
+          x: originX,
+          y: originY,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          gravity: 0.28,
+          drag: 0.962,
+          rotation: Math.random() * Math.PI * 2,
+          vr: (Math.random() - 0.5) * 0.3,
+          wobble: Math.random() * Math.PI * 2,
+          wobbleSpeed: 0.14 + Math.random() * 0.12,
+          size: 9 + Math.random() * 6,
+          life: 0,
+          maxLife: 76 + Math.random() * 22,
+          color: baseColors[i % baseColors.length],
+          shape: i % 4 === 0 ? "circle" : "rect",
+        });
+      }
+
+      // 양쪽 물, 불, 무지개 이모지 파티클
+      for (let i = 0; i < 8; i += 1) {
+        const emoji = burstEmojis[i % burstEmojis.length];
+        const sprite = getEmojiSprite(emoji);
+        if (!sprite) continue;
+        const angle = baseAngle + (Math.random() - 0.5) * spread;
+        const speed = (15 + Math.random() * 15) * speedScale;
+        spawned.push({
+          kind: "emoji",
+          x: originX,
+          y: originY,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          gravity: 0.25,
+          drag: 0.964,
+          rotation: (Math.random() - 0.5) * 0.6,
+          vr: (Math.random() - 0.5) * 0.08,
+          wobble: 0,
+          wobbleSpeed: 0,
+          size: 28 + Math.random() * 10,
+          life: 0,
+          maxLife: 82 + Math.random() * 22,
+          sprite,
+        });
+      }
+    };
+
+    const spawnCenterPop = () => {
+      const centerX = targetX;
+      const centerY = targetY + 12;
+
+      for (let i = 0; i < 20; i += 1) {
+        const angle = -Math.PI + Math.random() * Math.PI * 2;
+        const speed = (10 + Math.random() * 16) * speedScale;
+        spawned.push({
+          kind: "confetti",
+          x: centerX,
+          y: centerY,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - 3,
+          gravity: 0.26,
+          drag: 0.958,
+          rotation: Math.random() * Math.PI * 2,
+          vr: (Math.random() - 0.5) * 0.34,
+          wobble: Math.random() * Math.PI * 2,
+          wobbleSpeed: 0.16 + Math.random() * 0.14,
+          size: 9 + Math.random() * 5,
+          life: 0,
+          maxLife: 70 + Math.random() * 20,
+          color: baseColors[i % baseColors.length],
+          shape: i % 3 === 0 ? "circle" : "rect",
+        });
+      }
+
+      for (let i = 0; i < 8; i += 1) {
+        const emoji = burstEmojis[i % burstEmojis.length];
+        const sprite = getEmojiSprite(emoji);
+        if (!sprite) continue;
+        const angle = (i / 8) * Math.PI * 2 + (Math.random() - 0.5) * 0.3;
+        const speed = (10 + Math.random() * 13) * speedScale;
+        spawned.push({
+          kind: "emoji",
+          x: centerX,
+          y: centerY,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - 3,
+          gravity: 0.23,
+          drag: 0.96,
+          rotation: (Math.random() - 0.5) * 0.5,
+          vr: (Math.random() - 0.5) * 0.08,
+          wobble: 0,
+          wobbleSpeed: 0,
+          size: 28 + Math.random() * 10,
+          life: 0,
+          maxLife: 76 + Math.random() * 20,
+          sprite,
+        });
+      }
+    };
+
+    spawnSide(true);
+    spawnSide(false);
+    spawnCenterPop();
+
+    const combined = [...burstParticlesRef.current, ...spawned];
+    burstParticlesRef.current =
+      combined.length > MAX_BURST_PARTICLES
+        ? combined.slice(combined.length - MAX_BURST_PARTICLES)
+        : combined;
+
+    ensureBurstCanvas();
+    startBurstLoop();
   };
 
   const handleLike = () => {
@@ -389,7 +645,7 @@ export default function Closing() {
         <span className="mt-2 w-6 h-px bg-rose-300/70" />
       </div>
 
-      <div className="relative w-full max-w-[380px] mb-8">
+      <div ref={photoFrameRef} className="relative w-full max-w-[380px] mb-8">
         <div className="absolute -inset-2 rounded-[32px] bg-gradient-to-br from-rose-200/30 via-white/10 to-sky-200/30 blur-xl pointer-events-none" />
         <div className="relative rounded-[28px] overflow-hidden border border-white/80 shadow-[0_12px_36px_rgba(0,0,0,0.06)] aspect-[4/3] bg-white">
           <img
